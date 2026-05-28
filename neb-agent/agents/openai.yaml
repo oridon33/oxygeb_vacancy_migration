@@ -1,0 +1,4 @@
+interface:
+  display_name: "NEB Agent"
+  short_description: "Set up and run oxygen-hop NEB jobs on Slurm."
+  default_prompt: "Use this skill to prepare hop directories, generate NEB images, and manage Slurm submission and resubmission for oxygen migration runs."
