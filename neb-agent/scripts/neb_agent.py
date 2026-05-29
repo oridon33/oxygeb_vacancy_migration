@@ -329,17 +329,68 @@ def is_stalled_job(hop_dir, elapsed_sec, stalled_sec=3600, out_file="out.test"):
     return out_path.stat().st_size == 0
 
 
+def suggested_vasp_resources():
+    return {
+        "nodes": "1",
+        "tasks-per-node": "48",
+        "cpus-per-task": "1",
+        "mem": "200G",
+        "time": "48:00:00",
+    }
+
+
+def print_vasp_resource_suggestion():
+    prof = suggested_vasp_resources()
+    print("Suggested vasp_cpu resources for stability:")
+    print(f"  #SBATCH --nodes={prof['nodes']}")
+    print(f"  #SBATCH --tasks-per-node={prof['tasks-per-node']}")
+    print(f"  #SBATCH --cpus-per-task={prof['cpus-per-task']}")
+    print(f"  #SBATCH --mem={prof['mem']}")
+    print(f"  #SBATCH --time={prof['time']}")
+
+
+def maybe_update_vasp_cpu(hop_dir, ask_update=True):
+    vasp_cpu = hop_dir / "vasp_cpu"
+    if not vasp_cpu.exists():
+        return False
+    if not ask_update:
+        return False
+
+    ans = input("Do you want to update hop vasp_cpu with suggested resources before resubmit? (yes/no): ").strip().lower()
+    if ans not in {"yes", "y"}:
+        return False
+
+    prof = suggested_vasp_resources()
+    txt = vasp_cpu.read_text()
+
+    def set_or_add(text, key, value):
+        pat = rf"(?m)^#SBATCH\s+--{re.escape(key)}=.*$"
+        repl = f"#SBATCH --{key}={value}"
+        if re.search(pat, text):
+            return re.sub(pat, repl, text)
+        return text + ("\n" if not text.endswith("\n") else "") + repl + "\n"
+
+    txt = set_or_add(txt, "nodes", prof["nodes"])
+    txt = set_or_add(txt, "tasks-per-node", prof["tasks-per-node"])
+    txt = set_or_add(txt, "cpus-per-task", prof["cpus-per-task"])
+    txt = set_or_add(txt, "mem", prof["mem"])
+    txt = set_or_add(txt, "time", prof["time"])
+    vasp_cpu.write_text(txt)
+    return True
+
+
 def monitor_and_resubmit(
     hops,
     job_map,
     check_sec=120,
     max_resubmit=5,
     num_images=3,
-    stalled_sec=3600,
+    stalled_sec=1500,
     out_file="out.test",
 ):
     resub = {h: 0 for h in hops}
     done = set()
+    asked_vasp_update = False
 
     while len(done) < len(hops):
         live = active_job_info_for_hops(hops)
@@ -355,7 +406,18 @@ def monitor_and_resubmit(
             if info is not None:
                 jid = info["job_id"]
                 if is_stalled_job(h, info["elapsed_sec"], stalled_sec=stalled_sec, out_file=out_file):
-                    print(f"Stalled job detected for {h.name} (job {jid}). Canceling and resubmitting.")
+                    print(
+                        f"Unhealthy job detected for {h.name} (job {jid}) after {info['elapsed_sec']}s "
+                        f"with empty/missing {out_file}. This job will fail."
+                    )
+                    print_vasp_resource_suggestion()
+                    if not asked_vasp_update:
+                        updated = maybe_update_vasp_cpu(h, ask_update=True)
+                        if updated:
+                            print(f"Updated {h / 'vasp_cpu'} with suggested resources.")
+                        else:
+                            print("Keeping existing vasp_cpu resources.")
+                        asked_vasp_update = True
                     run(["scancel", str(jid)], check=False)
                     job_map.pop(h, None)
                 else:
@@ -449,7 +511,7 @@ def main():
     parser.add_argument("--no-submit", action="store_true")
     parser.add_argument("--monitor-only", action="store_true")
     parser.add_argument("--status-once", action="store_true")
-    parser.add_argument("--stalled-sec", type=int, default=3600)
+    parser.add_argument("--stalled-sec", type=int, default=1500)
     parser.add_argument("--out-file", default="out.test")
     args = parser.parse_args()
 

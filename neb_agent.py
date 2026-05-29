@@ -2,6 +2,7 @@
 import argparse
 import csv
 import getpass
+import os
 import re
 import shutil
 import subprocess
@@ -13,6 +14,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 CONV_STR = "reached required accuracy"
+OUT_TEST_CONV_STR = "reached required accuracy - stopping structural energy minimisation"
 
 
 def run(cmd, cwd=None, check=True):
@@ -290,6 +292,12 @@ def slurm_elapsed_to_sec(elapsed):
 
 
 def hop_converged(hop_dir, num_images=3):
+    out_test = hop_dir / "out.test"
+    if out_test.exists():
+        txt = out_test.read_text(errors="ignore")
+        if OUT_TEST_CONV_STR in txt:
+            return True
+
     for i in range(num_images + 2):
         outcar = hop_dir / f"{i:02d}" / "OUTCAR"
         if not outcar.exists():
@@ -323,10 +331,76 @@ def prepare_restart_inputs(hop_dir, num_images=3):
 def is_stalled_job(hop_dir, elapsed_sec, stalled_sec=3600, out_file="out.test"):
     if elapsed_sec < stalled_sec:
         return False
+
+    # Prefer image-level activity checks over out.test because some Slurm/VASP
+    # launch setups keep out.test empty while computation proceeds in 01/02/03.
+    newest_mtime = 0.0
+    for i in range(1, 4):  # active NEB images for num_images=3
+        img = hop_dir / f"{i:02d}"
+        for name in ("OUTCAR", "OSZICAR", "vasprun.xml"):
+            p = img / name
+            if p.exists():
+                newest_mtime = max(newest_mtime, p.stat().st_mtime)
+
+    if newest_mtime > 0.0:
+        inactive_for = time.time() - newest_mtime
+        return inactive_for >= stalled_sec
+
+    # Fallback when image files are missing: keep legacy out.test behavior.
     out_path = hop_dir / out_file
     if not out_path.exists():
         return True
     return out_path.stat().st_size == 0
+
+
+def suggested_vasp_resources():
+    return {
+        "nodes": "3",
+        "tasks-per-node": "48",
+        "cpus-per-task": "1",
+        "mem": "200G",
+        "time": "48:00:00",
+    }
+
+
+def print_vasp_resource_suggestion():
+    prof = suggested_vasp_resources()
+    print("Suggested vasp_cpu resources for stability:")
+    print(f"  #SBATCH --nodes={prof['nodes']}")
+    print(f"  #SBATCH --tasks-per-node={prof['tasks-per-node']}")
+    print(f"  #SBATCH --cpus-per-task={prof['cpus-per-task']}")
+    print(f"  #SBATCH --mem={prof['mem']}")
+    print(f"  #SBATCH --time={prof['time']}")
+
+
+def maybe_update_vasp_cpu(hop_dir, ask_update=True):
+    vasp_cpu = hop_dir / "vasp_cpu"
+    if not vasp_cpu.exists():
+        return False
+    if not ask_update:
+        return False
+
+    ans = input("Do you want to update hop vasp_cpu with suggested resources before resubmit? (yes/no): ").strip().lower()
+    if ans not in {"yes", "y"}:
+        return False
+
+    prof = suggested_vasp_resources()
+    txt = vasp_cpu.read_text()
+
+    def set_or_add(text, key, value):
+        pat = rf"(?m)^#SBATCH\s+--{re.escape(key)}=.*$"
+        repl = f"#SBATCH --{key}={value}"
+        if re.search(pat, text):
+            return re.sub(pat, repl, text)
+        return text + ("\n" if not text.endswith("\n") else "") + repl + "\n"
+
+    txt = set_or_add(txt, "nodes", prof["nodes"])
+    txt = set_or_add(txt, "tasks-per-node", prof["tasks-per-node"])
+    txt = set_or_add(txt, "cpus-per-task", prof["cpus-per-task"])
+    txt = set_or_add(txt, "mem", prof["mem"])
+    txt = set_or_add(txt, "time", prof["time"])
+    vasp_cpu.write_text(txt)
+    return True
 
 
 def monitor_and_resubmit(
@@ -335,13 +409,37 @@ def monitor_and_resubmit(
     check_sec=120,
     max_resubmit=5,
     num_images=3,
-    stalled_sec=3600,
+    stalled_sec=1500,
     out_file="out.test",
+    status_log_file=None,
+    status_log_interval=3600,
 ):
     resub = {h: 0 for h in hops}
     done = set()
+    asked_vasp_update = False
+    last_status_log = 0.0
+
+    def maybe_log_status(force=False):
+        nonlocal last_status_log
+        if not status_log_file:
+            return
+        now = time.time()
+        if not force and (now - last_status_log) < status_log_interval:
+            return
+        active = active_job_info_for_hops(hops)
+        converged_now = [h for h in hops if hop_converged(h, num_images=num_images)]
+        pending_now = [h for h in hops if h not in converged_now and h not in active]
+        line = (
+            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
+            f"total={len(hops)} converged={len(converged_now)} "
+            f"active={len(active)} pending={len(pending_now)}"
+        )
+        with open(status_log_file, "a") as f:
+            f.write(line + "\n")
+        last_status_log = now
 
     while len(done) < len(hops):
+        maybe_log_status()
         live = active_job_info_for_hops(hops)
         for h in hops:
             if h in done:
@@ -355,7 +453,18 @@ def monitor_and_resubmit(
             if info is not None:
                 jid = info["job_id"]
                 if is_stalled_job(h, info["elapsed_sec"], stalled_sec=stalled_sec, out_file=out_file):
-                    print(f"Stalled job detected for {h.name} (job {jid}). Canceling and resubmitting.")
+                    print(
+                        f"Unhealthy job detected for {h.name} (job {jid}) after {info['elapsed_sec']}s "
+                        f"with empty/missing {out_file}. This job will fail."
+                    )
+                    print_vasp_resource_suggestion()
+                    if not asked_vasp_update:
+                        updated = maybe_update_vasp_cpu(h, ask_update=True)
+                        if updated:
+                            print(f"Updated {h / 'vasp_cpu'} with suggested resources.")
+                        else:
+                            print("Keeping existing vasp_cpu resources.")
+                        asked_vasp_update = True
                     run(["scancel", str(jid)], check=False)
                     job_map.pop(h, None)
                 else:
@@ -381,6 +490,7 @@ def monitor_and_resubmit(
         time.sleep(check_sec)
 
     failed = [h.name for h in hops if h not in done]
+    maybe_log_status(force=True)
     return len(done), failed
 
 
@@ -449,8 +559,10 @@ def main():
     parser.add_argument("--no-submit", action="store_true")
     parser.add_argument("--monitor-only", action="store_true")
     parser.add_argument("--status-once", action="store_true")
-    parser.add_argument("--stalled-sec", type=int, default=3600)
+    parser.add_argument("--stalled-sec", type=int, default=1500)
     parser.add_argument("--out-file", default="out.test")
+    parser.add_argument("--status-log-file", default=None)
+    parser.add_argument("--status-log-interval", type=int, default=3600)
     args = parser.parse_args()
 
     base = Path(args.base_dir).resolve()
@@ -493,6 +605,8 @@ def main():
             num_images=args.num_images,
             stalled_sec=args.stalled_sec,
             out_file=args.out_file,
+            status_log_file=args.status_log_file,
+            status_log_interval=args.status_log_interval,
         )
 
         print("\n=== Final Report ===")
@@ -544,6 +658,8 @@ def main():
         num_images=args.num_images,
         stalled_sec=args.stalled_sec,
         out_file=args.out_file,
+        status_log_file=args.status_log_file,
+        status_log_interval=args.status_log_interval,
     )
 
     print("\n=== Final Report ===")
