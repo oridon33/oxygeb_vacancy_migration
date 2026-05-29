@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import csv
+import getpass
 import re
 import shutil
 import subprocess
@@ -266,6 +267,28 @@ def is_job_active(job_id):
     return bool(p.stdout.strip())
 
 
+def slurm_elapsed_to_sec(elapsed):
+    elapsed = elapsed.strip()
+    if not elapsed:
+        return 0
+    days = 0
+    if "-" in elapsed:
+        d, rest = elapsed.split("-", 1)
+        days = int(d)
+    else:
+        rest = elapsed
+
+    parts = rest.split(":")
+    if len(parts) == 3:
+        hh, mm, ss = map(int, parts)
+    elif len(parts) == 2:
+        hh = 0
+        mm, ss = map(int, parts)
+    else:
+        return 0
+    return days * 86400 + hh * 3600 + mm * 60 + ss
+
+
 def hop_converged(hop_dir, num_images=3):
     for i in range(num_images + 2):
         outcar = hop_dir / f"{i:02d}" / "OUTCAR"
@@ -277,11 +300,49 @@ def hop_converged(hop_dir, num_images=3):
     return True
 
 
-def monitor_and_resubmit(hops, job_map, check_sec=120, max_resubmit=5, num_images=3):
+def prepare_restart_inputs(hop_dir, num_images=3):
+    """
+    For each image folder, rotate POSCAR -> POSCAR1 and CONTCAR -> POSCAR
+    when CONTCAR exists, to restart from the latest relaxed geometry.
+    """
+    for i in range(num_images + 2):
+        img = hop_dir / f"{i:02d}"
+        poscar = img / "POSCAR"
+        poscar1 = img / "POSCAR1"
+        contcar = img / "CONTCAR"
+        if not contcar.exists():
+            continue
+
+        if poscar1.exists():
+            poscar1.unlink()
+        if poscar.exists():
+            poscar.rename(poscar1)
+        contcar.rename(poscar)
+
+
+def is_stalled_job(hop_dir, elapsed_sec, stalled_sec=3600, out_file="out.test"):
+    if elapsed_sec < stalled_sec:
+        return False
+    out_path = hop_dir / out_file
+    if not out_path.exists():
+        return True
+    return out_path.stat().st_size == 0
+
+
+def monitor_and_resubmit(
+    hops,
+    job_map,
+    check_sec=120,
+    max_resubmit=5,
+    num_images=3,
+    stalled_sec=3600,
+    out_file="out.test",
+):
     resub = {h: 0 for h in hops}
     done = set()
 
     while len(done) < len(hops):
+        live = active_job_info_for_hops(hops)
         for h in hops:
             if h in done:
                 continue
@@ -290,13 +351,20 @@ def monitor_and_resubmit(hops, job_map, check_sec=120, max_resubmit=5, num_image
                 done.add(h)
                 continue
 
-            jid = job_map.get(h)
-            if jid is not None and is_job_active(jid):
-                continue
+            info = live.get(h)
+            if info is not None:
+                jid = info["job_id"]
+                if is_stalled_job(h, info["elapsed_sec"], stalled_sec=stalled_sec, out_file=out_file):
+                    print(f"Stalled job detected for {h.name} (job {jid}). Canceling and resubmitting.")
+                    run(["scancel", str(jid)], check=False)
+                    job_map.pop(h, None)
+                else:
+                    continue
 
             if resub[h] >= max_resubmit:
                 continue
 
+            prepare_restart_inputs(h, num_images=num_images)
             p = run(["sbatch", "vasp_cpu"], cwd=h)
             m = re.search(r"Submitted batch job\s+(\d+)", p.stdout)
             if m:
@@ -306,11 +374,51 @@ def monitor_and_resubmit(hops, job_map, check_sec=120, max_resubmit=5, num_image
         pending = [h for h in hops if h not in done and resub[h] < max_resubmit]
         if not pending:
             break
-        print(f"Converged {len(done)}/{len(hops)}. Waiting {check_sec}s...")
+        print(
+            f"Completed {len(done)}/{len(hops)} hops. "
+            f"Pending/resubmittable: {len(pending)}. Waiting {check_sec}s..."
+        )
         time.sleep(check_sec)
 
     failed = [h.name for h in hops if h not in done]
     return len(done), failed
+
+
+def discover_hops(hop_root):
+    return sorted([d for d in hop_root.glob("hop_*") if d.is_dir()])
+
+
+def summarize_completion(hops, num_images=3):
+    completed = [h for h in hops if hop_converged(h, num_images=num_images)]
+    return len(completed), completed
+
+
+def active_job_info_for_hops(hops):
+    p = subprocess.run(
+        ["squeue", "-h", "-u", getpass.getuser(), "-o", "%A|%Z|%M|%t"],
+        text=True,
+        capture_output=True,
+    )
+    if p.returncode != 0:
+        return {}
+
+    by_path = {}
+    hop_paths = {str(h.resolve()): h for h in hops}
+    for line in p.stdout.splitlines():
+        parts = line.strip().split("|", 3)
+        if len(parts) != 4:
+            continue
+        jid, workdir, elapsed, state = [x.strip() for x in parts]
+        if not jid.isdigit():
+            continue
+        h = hop_paths.get(workdir)
+        if h is not None:
+            by_path[h] = {
+                "job_id": int(jid),
+                "elapsed_sec": slurm_elapsed_to_sec(elapsed),
+                "state": state,
+            }
+    return by_path
 
 
 def ask_defect_dir(default=None):
@@ -339,6 +447,10 @@ def main():
     parser.add_argument("--check-sec", type=int, default=120)
     parser.add_argument("--max-resubmit", type=int, default=5)
     parser.add_argument("--no-submit", action="store_true")
+    parser.add_argument("--monitor-only", action="store_true")
+    parser.add_argument("--status-once", action="store_true")
+    parser.add_argument("--stalled-sec", type=int, default=3600)
+    parser.add_argument("--out-file", default="out.test")
     args = parser.parse_args()
 
     base = Path(args.base_dir).resolve()
@@ -346,8 +458,50 @@ def main():
     csv_path = Path(args.csv).resolve() if args.csv else (base / "oxygen_migration_hopping.csv")
     hop_root = Path(args.hop_root).resolve() if args.hop_root else (base / "hop_pairs_192")
 
-    if not poscar.exists():
+    if not poscar.exists() and not args.monitor_only:
         raise FileNotFoundError(poscar)
+
+    if args.status_once:
+        if not hop_root.exists():
+            raise FileNotFoundError(hop_root)
+        hops = discover_hops(hop_root)
+        if not hops:
+            raise RuntimeError(f"No hop_* folders found in {hop_root}")
+        done_now, _ = summarize_completion(hops, num_images=args.num_images)
+        print(f"Status: completed hops {done_now}/{len(hops)}")
+        return
+
+    if args.monitor_only:
+        if not hop_root.exists():
+            raise FileNotFoundError(hop_root)
+        hops = discover_hops(hop_root)
+        if not hops:
+            raise RuntimeError(f"No hop_* folders found in {hop_root}")
+
+        done_now, _ = summarize_completion(hops, num_images=args.num_images)
+        print(f"Monitor-only: completed hops now {done_now}/{len(hops)}")
+
+        print("Checking for active jobs and monitoring/resubmitting incomplete hops")
+        info_map = active_job_info_for_hops(hops)
+        job_map = {h: info["job_id"] for h, info in info_map.items()}
+
+        converged, failed = monitor_and_resubmit(
+            hops,
+            job_map,
+            check_sec=args.check_sec,
+            max_resubmit=args.max_resubmit,
+            num_images=args.num_images,
+            stalled_sec=args.stalled_sec,
+            out_file=args.out_file,
+        )
+
+        print("\n=== Final Report ===")
+        print(f"Completed hops: {converged}/{len(hops)}")
+        if failed:
+            print("Not converged within retry limit:")
+            for f in failed:
+                print(f"  - {f}")
+        return
 
     defect_default = args.defect_dir
     defect = Path(defect_default).resolve() if defect_default else ask_defect_dir()
@@ -388,10 +542,12 @@ def main():
         check_sec=args.check_sec,
         max_resubmit=args.max_resubmit,
         num_images=args.num_images,
+        stalled_sec=args.stalled_sec,
+        out_file=args.out_file,
     )
 
     print("\n=== Final Report ===")
-    print(f"Converged hops: {converged}/{len(hops)}")
+    print(f"Completed hops: {converged}/{len(hops)}")
     if failed:
         print("Not converged within retry limit:")
         for f in failed:
