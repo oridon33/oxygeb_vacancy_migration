@@ -2,6 +2,7 @@
 import argparse
 import csv
 import getpass
+import json
 import os
 import re
 import shutil
@@ -359,7 +360,7 @@ def suggested_vasp_resources():
         "tasks-per-node": "48",
         "cpus-per-task": "1",
         "mem": "200G",
-        "time": "48:00:00",
+        "time": "72:00:00",
     }
 
 
@@ -403,6 +404,180 @@ def maybe_update_vasp_cpu(hop_dir, ask_update=True):
     return True
 
 
+def _parse_slurm_time_to_sec(val):
+    s = val.strip()
+    if "-" in s:
+        d, rest = s.split("-", 1)
+        days = int(d)
+    else:
+        days, rest = 0, s
+    parts = rest.split(":")
+    if len(parts) == 3:
+        h, m, sec = map(int, parts)
+    elif len(parts) == 2:
+        h, m = map(int, parts)
+        sec = 0
+    else:
+        h, m, sec = int(parts[0]), 0, 0
+    return days * 86400 + h * 3600 + m * 60 + sec
+
+
+def _format_sec_as_slurm_time(sec):
+    h = sec // 3600
+    m = (sec % 3600) // 60
+    s = sec % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def slurm_time_limited(hop_dir):
+    logs = sorted(hop_dir.glob("slurm-*.out"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not logs:
+        return False
+    txt = logs[0].read_text(errors="ignore")
+    return "DUE TO TIME LIMIT" in txt
+
+
+def _latest_slurm_log(hop_dir):
+    logs = sorted(hop_dir.glob("slurm-*.out"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return logs[0] if logs else None
+
+
+def _read_tail(path, max_chars=200000):
+    if not path or not path.exists():
+        return ""
+    txt = path.read_text(errors="ignore")
+    if len(txt) <= max_chars:
+        return txt
+    return txt[-max_chars:]
+
+
+def classify_failure(hop_dir, num_images=3):
+    patterns = [
+        ("walltime", [r"DUE TO TIME LIMIT"]),
+        ("zbrent", [r"\bZBRENT\b"]),
+        ("edddav", [r"\bEDDDAV\b"]),
+        ("rmm", [r"RMM:\s*.*ZHEGV", r"WARNING:\s*Sub-Space-Matrix"]),
+        ("missing_restart", [r"very serious problems", r"internal error in subroutine"]),
+    ]
+    haystacks = []
+    slurm_log = _latest_slurm_log(hop_dir)
+    haystacks.append(_read_tail(slurm_log))
+    out_test = hop_dir / "out.test"
+    haystacks.append(_read_tail(out_test))
+    for i in range(1, num_images + 1):
+        outcar = hop_dir / f"{i:02d}" / "OUTCAR"
+        haystacks.append(_read_tail(outcar))
+    txt = "\n".join(haystacks)
+    for label, pats in patterns:
+        for pat in pats:
+            if re.search(pat, txt, flags=re.IGNORECASE):
+                return label
+    return "unknown"
+
+
+def update_incar_for_failure(hop_dir, failure_label):
+    incar = hop_dir / "INCAR"
+    if not incar.exists():
+        return False
+    txt = incar.read_text()
+    original = txt
+
+    def set_or_add(text, key, value):
+        pat = rf"(?mi)^\s*{re.escape(key)}\s*=.*$"
+        repl = f"{key} = {value}"
+        if re.search(pat, text):
+            return re.sub(pat, repl, text)
+        return text + ("\n" if not text.endswith("\n") else "") + repl + "\n"
+
+    if failure_label in {"edddav", "rmm"}:
+        txt = set_or_add(txt, "ALGO", "Normal")
+        txt = set_or_add(txt, "NELM", "180")
+        txt = set_or_add(txt, "AMIX", "0.10")
+        txt = set_or_add(txt, "BMIX", "0.0001")
+    elif failure_label == "zbrent":
+        txt = set_or_add(txt, "POTIM", "0.10")
+        txt = set_or_add(txt, "NSW", "400")
+    elif failure_label == "missing_restart":
+        txt = set_or_add(txt, "ISTART", "0")
+        txt = set_or_add(txt, "ICHARG", "2")
+
+    if txt != original:
+        incar.write_text(txt)
+        return True
+    return False
+
+
+def clean_restart_files(hop_dir, num_images=3):
+    removed = 0
+    for i in range(num_images + 2):
+        img = hop_dir / f"{i:02d}"
+        for name in ("WAVECAR", "CHGCAR"):
+            p = img / name
+            if p.exists():
+                p.unlink()
+                removed += 1
+    return removed
+
+
+def load_recovery_state(hop_dir):
+    p = hop_dir / ".neb_agent_state.json"
+    if not p.exists():
+        return {"attempt": 0, "last_error": "", "last_action": ""}
+    try:
+        return json.loads(p.read_text())
+    except Exception:
+        return {"attempt": 0, "last_error": "", "last_action": ""}
+
+
+def save_recovery_state(hop_dir, state):
+    p = hop_dir / ".neb_agent_state.json"
+    p.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+def apply_recovery_actions(hop_dir, failure_label, num_images=3):
+    actions = []
+    if failure_label in {"missing_restart"}:
+        removed = clean_restart_files(hop_dir, num_images=num_images)
+        if removed:
+            actions.append(f"removed_restart_files={removed}")
+    if failure_label in {"edddav", "rmm", "zbrent", "missing_restart"}:
+        if update_incar_for_failure(hop_dir, failure_label):
+            actions.append("updated_INCAR")
+    if failure_label == "walltime":
+        updated, old_t, new_t = auto_fix_time_limit(hop_dir)
+        if updated:
+            actions.append(f"time_limit:{old_t or 'missing'}->{new_t}")
+    return actions
+
+
+def auto_fix_time_limit(hop_dir, min_time="72:00:00", step_hours=24, max_time="72:00:00"):
+    vasp_cpu = hop_dir / "vasp_cpu"
+    if not vasp_cpu.exists():
+        return False, None, None
+    txt = vasp_cpu.read_text()
+    m = re.search(r"(?m)^#SBATCH\s+--time=(.+)$", txt)
+    old = m.group(1).strip() if m else None
+    min_sec = _parse_slurm_time_to_sec(min_time)
+    max_sec = _parse_slurm_time_to_sec(max_time)
+    step_sec = int(step_hours) * 3600
+    if old is None:
+        new_sec = min_sec
+        txt = txt + ("\n" if not txt.endswith("\n") else "") + f"#SBATCH --time={_format_sec_as_slurm_time(new_sec)}\n"
+    else:
+        old_sec = _parse_slurm_time_to_sec(old)
+        new_sec = old_sec
+        if old_sec < min_sec:
+            new_sec = min_sec
+        elif slurm_time_limited(hop_dir):
+            new_sec = min(old_sec + step_sec, max_sec)
+        if new_sec == old_sec:
+            return False, old, old
+        txt = re.sub(r"(?m)^#SBATCH\s+--time=.*$", f"#SBATCH --time={_format_sec_as_slurm_time(new_sec)}", txt)
+    vasp_cpu.write_text(txt)
+    new = _format_sec_as_slurm_time(new_sec)
+    return True, old, new
+
+
 def monitor_and_resubmit(
     hops,
     job_map,
@@ -413,10 +588,10 @@ def monitor_and_resubmit(
     out_file="out.test",
     status_log_file=None,
     status_log_interval=3600,
+    dry_run_recovery=False,
 ):
     resub = {h: 0 for h in hops}
     done = set()
-    asked_vasp_update = False
     last_status_log = 0.0
 
     def maybe_log_status(force=False):
@@ -457,30 +632,67 @@ def monitor_and_resubmit(
                         f"Unhealthy job detected for {h.name} (job {jid}) after {info['elapsed_sec']}s "
                         f"with empty/missing {out_file}. This job will fail."
                     )
-                    print_vasp_resource_suggestion()
-                    if not asked_vasp_update:
-                        updated = maybe_update_vasp_cpu(h, ask_update=True)
-                        if updated:
-                            print(f"Updated {h / 'vasp_cpu'} with suggested resources.")
-                        else:
-                            print("Keeping existing vasp_cpu resources.")
-                        asked_vasp_update = True
+                    if dry_run_recovery:
+                        failure = classify_failure(h, num_images=num_images)
+                        planned = apply_recovery_actions(h, failure, num_images=num_images)
+                        print(
+                            f"[DRY-RUN] {h.name}: would cancel job {jid}; "
+                            f"error={failure}; actions={','.join(planned) if planned else 'restart_only'}"
+                        )
+                        continue
+                    updated, old_t, new_t = auto_fix_time_limit(h)
+                    if updated:
+                        print(f"Adjusted {h.name} time limit: {old_t or 'missing'} -> {new_t}")
                     run(["scancel", str(jid)], check=False)
                     job_map.pop(h, None)
                 else:
                     continue
 
-            if resub[h] >= max_resubmit:
+            if max_resubmit > 0 and resub[h] >= max_resubmit:
                 continue
 
+            failure = classify_failure(h, num_images=num_images)
+            state = load_recovery_state(h)
+            state["attempt"] = int(state.get("attempt", 0)) + 1
+            state["last_error"] = failure
+
+            actions = apply_recovery_actions(h, failure, num_images=num_images)
+            if failure == "unknown":
+                updated, old_t, new_t = auto_fix_time_limit(h)
+                if updated:
+                    actions.append(f"time_limit:{old_t or 'missing'}->{new_t}")
+            state["last_action"] = ",".join(actions) if actions else "restart_only"
+
+            if dry_run_recovery:
+                print(
+                    f"[DRY-RUN] {h.name}: would resubmit; "
+                    f"attempt={state['attempt']}; error={failure}; action={state['last_action']}"
+                )
+                continue
+
+            save_recovery_state(h, state)
+
             prepare_restart_inputs(h, num_images=num_images)
-            p = run(["sbatch", "vasp_cpu"], cwd=h)
+            p = run(["sbatch", "vasp_cpu"], cwd=h, check=False)
+            if p.returncode != 0:
+                # Keep monitoring loop alive; retry in next cycle after auto-fixes.
+                err = (p.stderr or "").strip().splitlines()
+                last = err[-1] if err else "unknown sbatch error"
+                print(f"Resubmit failed for {h.name}: {last}")
+                continue
             m = re.search(r"Submitted batch job\s+(\d+)", p.stdout)
             if m:
                 job_map[h] = int(m.group(1))
                 resub[h] += 1
+                print(
+                    f"Resubmitted {h.name} as job {job_map[h]} "
+                    f"(attempt={state['attempt']}, error={failure}, action={state['last_action']})"
+                )
 
-        pending = [h for h in hops if h not in done and resub[h] < max_resubmit]
+        if max_resubmit > 0:
+            pending = [h for h in hops if h not in done and resub[h] < max_resubmit]
+        else:
+            pending = [h for h in hops if h not in done]
         if not pending:
             break
         print(
@@ -555,7 +767,7 @@ def main():
     parser.add_argument("--num-images", type=int, default=3)
     parser.add_argument("--overlap-threshold", type=float, default=1.0)
     parser.add_argument("--check-sec", type=int, default=120)
-    parser.add_argument("--max-resubmit", type=int, default=5)
+    parser.add_argument("--max-resubmit", type=int, default=0)
     parser.add_argument("--no-submit", action="store_true")
     parser.add_argument("--monitor-only", action="store_true")
     parser.add_argument("--status-once", action="store_true")
@@ -563,6 +775,8 @@ def main():
     parser.add_argument("--out-file", default="out.test")
     parser.add_argument("--status-log-file", default=None)
     parser.add_argument("--status-log-interval", type=int, default=3600)
+    parser.add_argument("--dry-run-recovery", action="store_true")
+    parser.add_argument("--auto-approve-recovery", action="store_true")
     args = parser.parse_args()
 
     base = Path(args.base_dir).resolve()
@@ -594,6 +808,11 @@ def main():
         print(f"Monitor-only: completed hops now {done_now}/{len(hops)}")
 
         print("Checking for active jobs and monitoring/resubmitting incomplete hops")
+        if not args.dry_run_recovery and args.max_resubmit != 0 and not args.auto_approve_recovery:
+            ans = input("Monitor mode may cancel/resubmit jobs. Continue? (yes/no): ").strip().lower()
+            if ans not in {"yes", "y"}:
+                print("Recovery monitor cancelled by user.")
+                return
         info_map = active_job_info_for_hops(hops)
         job_map = {h: info["job_id"] for h, info in info_map.items()}
 
@@ -607,6 +826,7 @@ def main():
             out_file=args.out_file,
             status_log_file=args.status_log_file,
             status_log_interval=args.status_log_interval,
+            dry_run_recovery=args.dry_run_recovery,
         )
 
         print("\n=== Final Report ===")
@@ -650,6 +870,11 @@ def main():
     print(f"  Submitted {len(job_map)} jobs")
 
     print("Step 6: Monitor and auto-resubmit until minimum relaxation is reached")
+    if not args.dry_run_recovery and args.max_resubmit != 0 and not args.auto_approve_recovery:
+        ans = input("Step 6 may cancel/resubmit jobs. Continue? (yes/no): ").strip().lower()
+        if ans not in {"yes", "y"}:
+            print("Monitoring/resubmission cancelled by user.")
+            return
     converged, failed = monitor_and_resubmit(
         hops,
         job_map,
@@ -660,6 +885,7 @@ def main():
         out_file=args.out_file,
         status_log_file=args.status_log_file,
         status_log_interval=args.status_log_interval,
+        dry_run_recovery=args.dry_run_recovery,
     )
 
     print("\n=== Final Report ===")
